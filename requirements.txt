@@ -1,0 +1,10 @@
+pymupdf>=1.23.0
+pandas>=2.0.0
+openpyxl>=3.1.0
+winrt-Windows.Media.Ocr
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Storage
+winrt-Windows.Storage.Streams
+tabulate>=0.9.0
