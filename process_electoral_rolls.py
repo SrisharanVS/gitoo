@@ -19,6 +19,27 @@ async def ocr_image(file_path):
     result = await engine.recognize_async(software_bitmap)
     return [line.text for line in result.lines]
 
+async def ocr_image_words(file_path):
+    """Performs Windows OCR and returns list of words with coordinates."""
+    file = await StorageFile.get_file_from_path_async(os.path.abspath(file_path))
+    stream = await file.open_async(1)
+    decoder = await BitmapDecoder.create_async(stream)
+    software_bitmap = await decoder.get_software_bitmap_async()
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    result = await engine.recognize_async(software_bitmap)
+    words = []
+    for line in result.lines:
+        for word in line.words:
+            rect = word.bounding_rect
+            words.append({
+                "text": word.text,
+                "x": rect.x,
+                "y": rect.y,
+                "w": rect.width,
+                "h": rect.height
+            })
+    return words
+
 def clean_booth_name(booth_lines):
     """Cleans and joins booth name lines."""
     text = ' '.join(booth_lines).strip()
@@ -59,98 +80,238 @@ def extract_part_and_booth(lines, filename):
         
     return part_no, booth_name
 
-def parse_counts_from_page0(lines):
-    """Attempts to parse Male, Female, Third Gender, and Total counts from Page 0 OCR lines."""
+def parse_counts_from_page0(words):
+    """Attempts to parse Male, Female, Third Gender, and Total counts from Page 0 using spatial coordinates."""
     male, female, third_gender, total = None, None, 0, None
     
-    for idx, line in enumerate(lines):
-        line_clean = line.strip().lower()
-        if line_clean == 'male':
-            if idx + 1 < len(lines):
-                num_match = re.search(r'\d+', lines[idx+1])
-                if num_match:
-                    male = int(num_match.group())
-        elif line_clean == 'female':
-            if idx + 1 < len(lines):
-                num_match = re.search(r'\d+', lines[idx+1])
-                if num_match:
-                    female = int(num_match.group())
-        elif 'third gender' in line_clean:
-            if idx + 1 < len(lines):
-                num_match = re.search(r'\d+', lines[idx+1])
-                if num_match and lines[idx+1].strip().isdigit():
-                    third_gender = int(num_match.group())
-        elif line_clean == 'total':
-            if idx + 1 < len(lines):
-                num_match = re.search(r'\d+', lines[idx+1])
-                if num_match:
-                    total = int(num_match.group())
-                    
-    # Double-check for merged lines like "Male 443" or "Total 883"
-    for line in lines:
-        line_lower = line.lower()
-        if 'male' in line_lower and male is None:
-            m = re.search(r'male\s+(\d+)', line_lower)
-            if m:
-                male = int(m.group(1))
-        if 'female' in line_lower and female is None:
-            m = re.search(r'female\s+(\d+)', line_lower)
-            if m:
-                female = int(m.group(1))
-        if 'total' in line_lower and total is None:
-            m = re.search(r'total\s+(\d+)', line_lower)
-            if m:
-                total = int(m.group(1))
+    # 1. Locate the electors table header dynamically by looking for Male/Female
+    y_header = None
+    for w in words:
+        txt = w["text"].lower()
+        if txt == "male" and w["y"] > 2000 and 600 <= w["x"] <= 950:
+            y_header = w["y"]
+            break
+        elif txt == "female" and w["y"] > 2000 and 1000 <= w["x"] <= 1400:
+            y_header = w["y"]
+            break
+            
+    if y_header is None:
+        y_header = 2827  # Fallback to standard coordinates
+        
+    # 2. Extract numeric words located directly below the header row
+    row_numbers = []
+    for w in words:
+        if y_header + 40 < w["y"] < y_header + 160:
+            clean_txt = re.sub(r'[^\d]', '', w["text"])
+            if clean_txt:
+                row_numbers.append({
+                    "val": int(clean_txt),
+                    "x": w["x"] + w["w"]/2
+                })
                 
+    # 3. Map numeric values to their columns by horizontal X position
+    for num in row_numbers:
+        x = num["x"]
+        val = num["val"]
+        if 600 <= x <= 950:
+            male = val
+        elif 1000 <= x <= 1400:
+            female = val
+        elif 1500 <= x <= 1850:
+            third_gender = val
+        elif 2000 <= x <= 2350:
+            total = val
+            
+    # 4. Resolve missing values mathematically if exactly three are present
+    knowns = [male, female, third_gender, total]
+    none_count = knowns.count(None)
+    
+    if none_count == 1:
+        if total is None:
+            total = male + female + third_gender
+        elif male is None:
+            male = max(0, total - female - third_gender)
+        elif female is None:
+            female = max(0, total - male - third_gender)
+        elif third_gender is None:
+            third_gender = max(0, total - male - female)
+            
     return male, female, third_gender, total
 
-def parse_counts_from_summary(lines):
-    """Parses Male, Female, Third Gender, and Total counts from Summary page OCR lines."""
-    male, female, third_gender, total = None, None, 0, None
-    
-    male_nums = []
-    female_nums = []
-    total_nums = []
-    state = 'none'
-    
-    for idx, line in enumerate(lines):
-        line_clean = line.strip().lower()
-        
-        # Stop collecting Total numbers once we reach Net Elector or B) NUMBER of modifications
-        if 'net elector' in line_clean or 'number of modifications' in line_clean:
-            state = 'none'
-            continue
-            
-        # State transitions
-        if line_clean == 'male':
-            state = 'male'
-            continue
-        elif 'female' in line_clean and not any(k in line_clean for k in ['difference', 'modification']):
-            state = 'female'
-            continue
-        elif line_clean in ['gender', 'third gender']:
-            state = 'gender'
-            continue
-        elif line_clean == 'total':
-            state = 'total'
-            continue
-            
-        nums = [int(n) for n in re.findall(r'\b\d+\b', line_clean)]
-        if nums:
-            if state == 'male':
-                male_nums.extend(nums)
-            elif state == 'female':
-                female_nums.extend(nums)
-            elif state == 'total':
-                total_nums.extend(nums)
+def parse_counts_from_summary(words):
+    """Parses Male, Female, Third Gender, and Total counts from Summary page using spatial coordinates & math solver."""
+    # 1. Filter numeric words that belong to the table.
+    table_numbers = []
+    for w in words:
+        if 600 < w["y"] < 3000:
+            clean_txt = re.sub(r'[^\d]', '', w["text"])
+            if clean_txt:
+                table_numbers.append({
+                    "val": int(clean_txt),
+                    "x": w["x"] + w["w"]/2,
+                    "y": w["y"]
+                })
                 
-    if male_nums:
-        male = male_nums[-1]
-    if female_nums:
-        female = female_nums[-1]
-    if total_nums:
-        total = total_nums[-1]
+    if not table_numbers:
+        return None, None, 0, None
         
+    # 2. Cluster X coordinates of all numbers to find the columns.
+    x_coords = [n["x"] for n in table_numbers]
+    clusters = []
+    for x in sorted(x_coords):
+        added = False
+        for c in clusters:
+            avg_c = sum(c) / len(c)
+            if abs(x - avg_c) < 60:
+                c.append(x)
+                added = True
+                break
+        if not added:
+            clusters.append([x])
+            
+    cluster_centers = sorted([sum(c)/len(c) for c in clusters])
+    table_col_centers = [center for center in cluster_centers if center > 1500]
+    
+    # Map column centers or use default expected layout coordinates
+    cols = {
+        "Male": 1710.5,
+        "Female": 1915.5,
+        "Third Gender": 2120.0,
+        "Total": 2300.0
+    }
+    
+    if len(table_col_centers) == 4:
+        cols["Male"] = table_col_centers[0]
+        cols["Female"] = table_col_centers[1]
+        cols["Third Gender"] = table_col_centers[2]
+        cols["Total"] = table_col_centers[3]
+    elif len(table_col_centers) == 3:
+        for c in table_col_centers:
+            if abs(c - 1710) < 80:
+                cols["Male"] = c
+            elif abs(c - 1915) < 80:
+                cols["Female"] = c
+            elif abs(c - 2120) < 80:
+                cols["Third Gender"] = c
+            elif abs(c - 2300) < 80:
+                cols["Total"] = c
+                
+    # 3. Group numbers into rows based on Y coordinates
+    rows_grouped = []
+    for tn in table_numbers:
+        added = False
+        for r in rows_grouped:
+            avg_y = sum([item["y"] for item in r]) / len(r)
+            if abs(tn["y"] - avg_y) < 25:
+                r.append(tn)
+                added = True
+                break
+        if not added:
+            rows_grouped.append([tn])
+            
+    # Sort rows by Y
+    table_rows = []
+    for r in sorted(rows_grouped, key=lambda row: sum([item["y"] for item in row])/len(row)):
+        row_data = {col: None for col in ["Male", "Female", "Third Gender", "Total"]}
+        row_y = sum([item["y"] for item in r])/len(r)
+        
+        for item in r:
+            closest_col = min(cols.keys(), key=lambda col: abs(item["x"] - cols[col]))
+            if abs(item["x"] - cols[closest_col]) < 100:
+                row_data[closest_col] = item["val"]
+                
+        if any(v is not None for v in row_data.values()):
+            row_data["y"] = row_y
+            table_rows.append(row_data)
+            
+    # 4. Find the key rows: Mother Roll (~736), Total Additions (~2035), Total Deletions (~2511), Net (~2760)
+    grid = {
+        "mother": {"Male": None, "Female": None, "Third Gender": None, "Total": None},
+        "additions": {"Male": None, "Female": None, "Third Gender": None, "Total": None},
+        "deletions": {"Male": None, "Female": None, "Third Gender": None, "Total": None},
+        "net": {"Male": None, "Female": None, "Third Gender": None, "Total": None}
+    }
+    
+    def find_closest(target_y):
+        candidates = [r for r in table_rows if abs(r["y"] - target_y) < 100]
+        if candidates:
+            return min(candidates, key=lambda r: abs(r["y"] - target_y))
+        return None
+        
+    r_mother = find_closest(736)
+    r_additions = find_closest(2035)
+    r_deletions = find_closest(2511)
+    r_net = find_closest(2760)
+    
+    if r_mother:
+        for c in grid["mother"]: grid["mother"][c] = r_mother[c]
+    if r_additions:
+        for c in grid["additions"]: grid["additions"][c] = r_additions[c]
+    if r_deletions:
+        for c in grid["deletions"]: grid["deletions"][c] = r_deletions[c]
+    if r_net:
+        for c in grid["net"]: grid["net"][c] = r_net[c]
+        
+    # 5. Sanitize the grid: if Total < Male or Total < Female, it is an OCR error, clear Total
+    col_names = ["Male", "Female", "Third Gender", "Total"]
+    row_names = ["mother", "additions", "deletions", "net"]
+    
+    for r_name in row_names:
+        r = grid[r_name]
+        # Default Third Gender to 0 if not detected
+        if r["Third Gender"] is None:
+            r["Third Gender"] = 0
+            
+        if r["Total"] is not None:
+            if r["Male"] is not None and r["Total"] < r["Male"]:
+                r["Total"] = None
+            elif r["Female"] is not None and r["Total"] < r["Female"]:
+                r["Total"] = None
+                
+    # 6. Iterative Grid Constraint Solver
+    changed = True
+    iterations = 0
+    while changed and iterations < 10:
+        changed = False
+        iterations += 1
+        
+        # Horizontal solving: Total = Male + Female + Third Gender
+        for r_name in row_names:
+            r = grid[r_name]
+            known_cols = [c for c in ["Male", "Female", "Third Gender", "Total"] if r[c] is not None]
+            if len(known_cols) == 3:
+                if r["Total"] is None:
+                    r["Total"] = r["Male"] + r["Female"] + r["Third Gender"]
+                    changed = True
+                else:
+                    missing_col = [c for c in ["Male", "Female", "Third Gender"] if r[c] is None][0]
+                    other_sum = sum(r[c] for c in ["Male", "Female", "Third Gender"] if r[c] is not None)
+                    r[missing_col] = max(0, r["Total"] - other_sum)
+                    changed = True
+                    
+        # Vertical solving: Net = Mother + Additions - Deletions
+        for c in col_names:
+            known_rows = [r_name for r_name in row_names if grid[r_name][c] is not None]
+            if len(known_rows) == 3:
+                if grid["net"][c] is None:
+                    grid["net"][c] = max(0, grid["mother"][c] + grid["additions"][c] - grid["deletions"][c])
+                    changed = True
+                elif grid["mother"][c] is None:
+                    grid["mother"][c] = max(0, grid["net"][c] - grid["additions"][c] + grid["deletions"][c])
+                    changed = True
+                elif grid["additions"][c] is None:
+                    grid["additions"][c] = max(0, grid["net"][c] - grid["mother"][c] + grid["deletions"][c])
+                    changed = True
+                elif grid["deletions"][c] is None:
+                    grid["deletions"][c] = max(0, grid["mother"][c] + grid["additions"][c] - grid["net"][c])
+                    changed = True
+                    
+    # Return solved Net Electors row values
+    male = grid["net"]["Male"]
+    female = grid["net"]["Female"]
+    third_gender = grid["net"]["Third Gender"]
+    total = grid["net"]["Total"]
+    
     return male, female, third_gender, total
 
 async def process_pdf(pdf_path, loop):
@@ -158,13 +319,14 @@ async def process_pdf(pdf_path, loop):
     print(f"\nProcessing {filename}...")
     doc = fitz.open(pdf_path)
     
-    # 1. OCR Page 0 to get Part No and Booth Name
+    # 1. OCR Page 0 to get Part No, Booth Name, and elector counts
     page_0 = doc[0]
     pix_0 = page_0.get_pixmap(dpi=300)
     img0_path = f"temp_p0_{filename}.png"
     pix_0.save(img0_path)
     
     lines_0 = await ocr_image(img0_path)
+    words_0 = await ocr_image_words(img0_path)
     if os.path.exists(img0_path):
         os.remove(img0_path)
         
@@ -172,8 +334,8 @@ async def process_pdf(pdf_path, loop):
     print(f"  -> Part Number: {part_no}")
     print(f"  -> Booth Name: {booth_name}")
     
-    # 2. Parse counts from Page 0
-    male, female, third_gender, total = parse_counts_from_page0(lines_0)
+    # 2. Parse counts from Page 0 using spatial coordinates
+    male, female, third_gender, total = parse_counts_from_page0(words_0)
     
     # Page 0 mathematical validation
     val_passed = (male is not None) and (female is not None) and (total is not None) and (male + female + third_gender == total)
@@ -188,11 +350,11 @@ async def process_pdf(pdf_path, loop):
         img_sum_path = f"temp_sum_{filename}.png"
         pix_sum.save(img_sum_path)
         
-        lines_sum = await ocr_image(img_sum_path)
+        words_sum = await ocr_image_words(img_sum_path)
         if os.path.exists(img_sum_path):
             os.remove(img_sum_path)
             
-        s_male, s_female, s_third_gender, s_total = parse_counts_from_summary(lines_sum)
+        s_male, s_female, s_third_gender, s_total = parse_counts_from_summary(words_sum)
         
         # Update values if successfully retrieved
         if s_male is not None: male = s_male
@@ -200,17 +362,7 @@ async def process_pdf(pdf_path, loop):
         if s_third_gender is not None: third_gender = s_third_gender
         if s_total is not None: total = s_total
         
-        # Mathematical deduction & correction
-        # If Total is a page count (e.g. 32/35) or missing, calculate it mathematically from Male and Female
-        if male is not None and female is not None:
-            expected_total = male + female + third_gender
-            if total is None or total != expected_total:
-                total = expected_total
-        elif male is not None and total is not None and female is None:
-            female = total - male - third_gender
-        elif female is not None and total is not None and male is None:
-            male = total - female - third_gender
-            
+        # Mathematical deduction & validation check
         val_passed = (male is not None) and (female is not None) and (total is not None) and (male + female + third_gender == total)
         if val_passed:
             print(f"  [Success] Summary-page fallback successful (M={male}, F={female}, T={third_gender}, Tot={total}).")
